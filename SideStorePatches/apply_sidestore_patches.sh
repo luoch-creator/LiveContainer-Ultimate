@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Clones exact LiveContainer/SideStore@6c257acf + submodules (SideSign@752d1ef6)
-# and applies our source-level memory entitlement retention & tiered fallback patches.
+# and applies our source-level patches: memory entitlement retention & tiered fallback,
+# plus the SideSign GrandSlam Xcode-headers fix for Apple ID sign-in (-20970 / HTTP 503).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${1:-SideStore-patched}"
@@ -32,6 +33,10 @@ fi
 echo "==> Applying SideSign memory entitlement retention patch"
 git -C "$TARGET_DIR/Dependencies/SideSign" apply --check "$SCRIPT_DIR/sidesign-752d1ef6-keep-memory-entitlements.patch"
 git -C "$TARGET_DIR/Dependencies/SideSign" apply "$SCRIPT_DIR/sidesign-752d1ef6-keep-memory-entitlements.patch"
+
+echo "==> Applying SideSign GrandSlam Xcode headers patch (fixes Apple ID sign-in -20970 / HTTP 503)"
+git -C "$TARGET_DIR/Dependencies/SideSign" apply --check "$SCRIPT_DIR/sidesign-8f215475-grandslam-20970-xcode-headers.patch"
+git -C "$TARGET_DIR/Dependencies/SideSign" apply "$SCRIPT_DIR/sidesign-8f215475-grandslam-20970-xcode-headers.patch"
 
 ACTUAL_MINIMUXER="$(git -C "$TARGET_DIR/Dependencies/minimuxer" rev-parse HEAD)"
 echo "==> minimuxer HEAD: $ACTUAL_MINIMUXER"
