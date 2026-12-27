@@ -3,11 +3,15 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  probe-xcode27:
-    runs-on: xcode-27
+  probe-ubuntu:
+    runs-on: ubuntu-latest
     steps:
-      - run: sw_vers && xcodebuild -version
-  probe-xcode27-xlarge:
-    runs-on: xcode-27-xlarge
+      - run: uname -a
+  probe-macos15:
+    runs-on: macos-15
     steps:
-      - run: sw_vers && xcodebuild -version
+      - run: sw_vers
+  probe-macos26:
+    runs-on: macos-26
+    steps:
+      - run: sw_vers
