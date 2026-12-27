@@ -1,0 +1,354 @@
+diff --git a/Common/LockdownDirectRelay.swift b/Common/LockdownDirectRelay.swift
+new file mode 100644
+index 0000000..2e2eea2
+--- /dev/null
++++ b/Common/LockdownDirectRelay.swift
+@@ -0,0 +1,285 @@
++//
++//  LockdownDirectRelay.swift
++//  MinimuxerCommon
++//
++//  Zero-VPN on-device lockdownd transport for iOS 26.4+.
++//
++//  iOS 26.4 added a lockdownd peer/source-address check, and the sandbox blocks
++//  plain outbound connections from a sandboxed app to the local TCP 62078 endpoint
++//  (see zhosix/ldprobe). A dual-stack socket bound to lo0 with a v4-mapped source
++//  taken from a local interface address still reaches lockdownd. The idevice FFI
++//  cannot apply those socket options, so this relay accepts plain local TCP
++//  connections from the idevice TCP provider and bridges them byte-transparently
++//  to lockdownd over such a socket. The lockdown TLS handshake stays end-to-end.
++//
++
++import Foundation
++import Darwin
++
++public final class LockdownDirectRelay {
++    public static let shared = LockdownDirectRelay()
++
++    /// Interfaces whose IPv4 address lockdownd accepts as a peer, as verified by the
++    /// ldprobe diagnostic: Wi-Fi (en0) and the Personal Hotspot bridge (bridge100,
++    /// which iOS creates even with zero tethered clients while the hotspot is on).
++    private static let candidateInterfaces = ["en0", "bridge100"]
++    private static let bufferLength = 16384
++    private static let connectTimeoutMs: Int32 = 800
++
++    private let queue = DispatchQueue(label: "minimuxer.lockdown-direct-relay")
++    private var acceptor: TCPAcceptor?
++    private var acceptLoopScheduled = false
++
++    private init() {}
++
++    private var peerCheckBypassApplicable: Bool {
++        let v = ProcessInfo.processInfo.operatingSystemVersion
++        if v.majorVersion > 26 { return true }
++        return v.majorVersion == 26 && v.minorVersion >= 4
++    }
++
++    /// When `ip` is an interface address this process can loop back to directly on
++    /// iOS 26.4+, returns the loopback endpoint the caller should dial instead of
++    /// `ip`. Returns nil when the relay is not applicable and the caller must keep
++    /// using the original endpoint.
++    public func routeEndpointIfBeneficial(ip: String) -> (host: String, port: UInt16)? {
++        guard peerCheckBypassApplicable else { return nil }
++        guard candidateIPv4s().contains(where: { $0.ip == ip }) else { return nil }
++
++        var relayEndpoint: (host: String, port: UInt16)? = nil
++        queue.sync {
++            if acceptor == nil, let a = try? TCPAcceptor(port: MinimuxerConstants.lockdownDirectRelayPort) {
++                acceptor = a
++                debugLog("[lockdown-relay] listening on \(MinimuxerConstants.usbmuxdHost):\(MinimuxerConstants.lockdownDirectRelayPort)")
++            }
++            if acceptor != nil && !acceptLoopScheduled {
++                acceptLoopScheduled = true
++                scheduleAcceptLoop()
++            }
++            if acceptor != nil {
++                relayEndpoint = (MinimuxerConstants.usbmuxdHost, MinimuxerConstants.lockdownDirectRelayPort)
++            }
++        }
++        return relayEndpoint
++    }
++
++    // MARK: - Interface discovery
++
++    private struct InterfaceIPv4 {
++        let name: String
++        let ip: String
++    }
++
++    private func candidateIPv4s() -> [InterfaceIPv4] {
++        var result: [InterfaceIPv4] = []
++        var ifap: UnsafeMutablePointer<ifaddrs>? = nil
++        guard getifaddrs(&ifap) == 0, let first = ifap else { return result }
++        defer { freeifaddrs(first) }
++
++        var cursor = first
++        while true {
++            let ifa = cursor.pointee
++            if let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET), let namePtr = ifa.ifa_name {
++                let name = String(cString: namePtr)
++                if LockdownDirectRelay.candidateInterfaces.contains(name) {
++                    let flags = ifa.ifa_flags
++                    let usable = (flags & UInt32(IFF_UP)) != 0
++                        && (flags & UInt32(IFF_RUNNING)) != 0
++                        && (flags & UInt32(IFF_LOOPBACK)) == 0
++                        && (flags & UInt32(IFF_POINTOPOINT)) == 0
++                    if usable {
++                        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
++                        if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
++                            var ip = String(cString: host)
++                            if let pct = ip.firstIndex(of: "%") {
++                                ip = String(ip[..<pct])
++                            }
++                            result.append(InterfaceIPv4(name: name, ip: ip))
++                        }
++                    }
++                }
++            }
++            guard let next = cursor.pointee.ifa_next else { break }
++            cursor = next
++        }
++        return result.sorted {
++            (LockdownDirectRelay.candidateInterfaces.firstIndex(of: $0.name) ?? .max)
++                < (LockdownDirectRelay.candidateInterfaces.firstIndex(of: $1.name) ?? .max)
++        }
++    }
++
++    // MARK: - Accept loop
++
++    private func scheduleAcceptLoop() {
++        DispatchQueue(label: "minimuxer.lockdown-direct-relay.accept", qos: .utility).async { [weak self] in
++            while let self, let acceptor = self.acceptor {
++                guard let clientFD = try? acceptor.accept() else { break }
++                var nosigpipe: Int32 = 1
++                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
++                self.bridge(clientFD: clientFD)
++            }
++        }
++    }
++
++    private func bridge(clientFD: Int32) {
++        DispatchQueue.global(qos: .utility).async { [weak self] in
++            guard let self else {
++                close(clientFD)
++                return
++            }
++            let ips = self.candidateIPv4s().map(\.ip)
++            guard let outFD = self.dialLockdown(interfaceIPs: ips) else {
++                debugLog("[lockdown-relay] dial lockdownd failed; dropping relayed connection")
++                close(clientFD)
++                return
++            }
++            self.pumpPair(a: clientFD, b: outFD)
++        }
++    }
++
++    // MARK: - ldprobe-style lockdownd dial
++
++    private func dialLockdown(interfaceIPs: [String]) -> Int32? {
++        let lo0 = if_nametoindex("lo0")
++        guard lo0 != 0 else { return nil }
++
++        for ip in interfaceIPs {
++            let fd = socket(AF_INET6, SOCK_STREAM, 0)
++            guard fd >= 0 else { continue }
++
++            var v6only: Int32 = 0
++            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
++
++            var index = lo0
++            setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
++
++            var addr6 = in6_addr()
++            let mapped = "::ffff:\(ip)"
++            guard mapped.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
++                close(fd)
++                continue
++            }
++
++            var source = sockaddr_in6()
++            source.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
++            source.sin6_family = sa_family_t(AF_INET6)
++            source.sin6_addr = addr6
++            let bound = withUnsafePointer(to: &source) { ptr in
++                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
++                    bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
++                }
++            }
++            guard bound == 0 else {
++                close(fd)
++                continue
++            }
++
++            let flags = fcntl(fd, F_GETFL, 0)
++            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
++
++            var dest = sockaddr_in6()
++            dest.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
++            dest.sin6_family = sa_family_t(AF_INET6)
++            dest.sin6_port = MinimuxerConstants.lockdowndPort.bigEndian
++            dest.sin6_addr = addr6
++            let rc = withUnsafePointer(to: &dest) { ptr in
++                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
++                    connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
++                }
++            }
++
++            var connected = (rc == 0)
++            if !connected && errno == EINPROGRESS {
++                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
++                let pr = poll(&pfd, 1, LockdownDirectRelay.connectTimeoutMs)
++                if pr > 0 {
++                    var soerr: Int32 = 0
++                    var len = socklen_t(MemoryLayout<Int32>.size)
++                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len)
++                    connected = (soerr == 0)
++                }
++            }
++            _ = fcntl(fd, F_SETFL, flags)
++
++            guard connected else {
++                verboseLog("[lockdown-relay] dial \(ip):\(MinimuxerConstants.lockdowndPort) failed errno=\(errno)")
++                close(fd)
++                continue
++            }
++
++            var timeout = timeval(tv_sec: 30, tv_usec: 0)
++            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++            var nosigpipe: Int32 = 1
++            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
++
++            debugLog("[lockdown-relay] connected to lockdownd via \(ip) (lo0-bound, v4-mapped)")
++            return fd
++        }
++        return nil
++    }
++
++    // MARK: - Byte pump
++
++    private func pumpPair(a: Int32, b: Int32) {
++        var buf = [UInt8](repeating: 0, count: LockdownDirectRelay.bufferLength)
++        var aOpen = true
++        var bOpen = true
++
++        while aOpen && bOpen {
++            var fds = [pollfd(fd: a, events: Int16(POLLIN), revents: 0),
++                       pollfd(fd: b, events: Int16(POLLIN), revents: 0)]
++            let n = poll(&fds, 2, -1)
++            if n <= 0 {
++                if errno == EINTR { continue }
++                break
++            }
++
++            if (fds[0].revents & Int16(POLLIN)) != 0 {
++                bOpen = forward(from: a, to: b, buffer: &buf)
++            }
++            if (fds[1].revents & Int16(POLLIN)) != 0 {
++                aOpen = forward(from: b, to: a, buffer: &buf)
++            }
++
++            let hangup = (fds[0].revents & Int16(POLLHUP | POLLERR)) != 0
++                || (fds[1].revents & Int16(POLLHUP | POLLERR)) != 0
++            if hangup && (fds[0].revents & Int16(POLLIN)) == 0 && (fds[1].revents & Int16(POLLIN)) == 0 {
++                break
++            }
++        }
++
++        close(a)
++        close(b)
++    }
++
++    private func forward(from: Int32, to: Int32, buffer: inout [UInt8]) -> Bool {
++        let n = recv(from, &buffer, buffer.count, 0)
++        if n > 0 {
++            return sendAll(to, buffer, n)
++        }
++        if n == 0 { return false }
++        if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { return true }
++        return false
++    }
++
++    private func sendAll(_ fd: Int32, _ buffer: [UInt8], _ count: Int) -> Bool {
++        var sent = 0
++        while sent < count {
++            let n = buffer.withUnsafeBytes { raw in
++                send(fd, raw.baseAddress!.advanced(by: sent), count - sent, 0)
++            }
++            if n > 0 {
++                sent += n
++                continue
++            }
++            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
++                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
++                if poll(&pfd, 1, -1) <= 0 && errno != EINTR { return false }
++                continue
++            }
++            return false
++        }
++        return true
++    }
++}
+diff --git a/Common/MinimuxerConstants.swift b/Common/MinimuxerConstants.swift
+index 3fb18a8..31957f4 100644
+--- a/Common/MinimuxerConstants.swift
++++ b/Common/MinimuxerConstants.swift
+@@ -18,6 +18,8 @@ public enum MinimuxerConstants {
+     public static let usbmuxdPort: UInt16 = 27015       // usbmux daemon port
+     public static let usbmuxdSocket = "\(usbmuxdHost):\(usbmuxdPort)"
+ 
++    public static let lockdownDirectRelayPort: UInt16 = 27078 // local relay fronting lockdownd 62078 (iOS 26.4+ zero-VPN path)
++
+     public static let empServerHost = "127.0.0.1"
+     public static let empServerPort: UInt16 = 51820     // default EMProxy WireGuard loopback port
+     
+diff --git a/Common/Package.swift b/Common/Package.swift
+index ef0cb02..a5adb4d 100644
+--- a/Common/Package.swift
++++ b/Common/Package.swift
+@@ -26,7 +26,8 @@ let package = Package(
+                 "ConcurrencyUtils.swift",
+                 "PairingFile.swift",
+                 "PairingProtocol.swift",
+-                "TCPAcceptor.swift"
++                "TCPAcceptor.swift",
++                "LockdownDirectRelay.swift"
+             ]
+         )
+     ]
+diff --git a/DeviceGateway/idevice/IdeviceGateway.swift b/DeviceGateway/idevice/IdeviceGateway.swift
+index e9310d0..cea9880 100644
+--- a/DeviceGateway/idevice/IdeviceGateway.swift
++++ b/DeviceGateway/idevice/IdeviceGateway.swift
+@@ -582,7 +582,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+         }
+ 
+         var provider: OpaquePointer? = nil
+-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
++        var dialIp = deviceEndpointIp
++        var dialPort = MinimuxerConstants.lockdowndPort
++        if let relay = LockdownDirectRelay.shared.routeEndpointIfBeneficial(ip: deviceEndpointIp) {
++            debugLog("[IdeviceGateway] routing lockdownd provider via direct relay \(relay.host):\(relay.port)")
++            dialIp = relay.host
++            dialPort = relay.port
++        }
++        let provErr = try withSockaddr(ip: dialIp, port: dialPort) { sockaddrPtr, _ in
+             sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                 return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
+             }
+@@ -1471,7 +1478,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+ 
+         verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(MinimuxerConstants.lockdowndPort)...")
+         var provider: OpaquePointer? = nil
+-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
++        var dialIp = deviceEndpointIp
++        var dialPort = MinimuxerConstants.lockdowndPort
++        if let relay = LockdownDirectRelay.shared.routeEndpointIfBeneficial(ip: deviceEndpointIp) {
++            debugLog("[IdeviceGateway] routing lockdownd provider via direct relay \(relay.host):\(relay.port)")
++            dialIp = relay.host
++            dialPort = relay.port
++        }
++        let provErr = try withSockaddr(ip: dialIp, port: dialPort) { sockaddrPtr, _ in
+             sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                 return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
+             }
