@@ -46,6 +46,14 @@ jobs:
           clang /tmp/dylibify-src/main.m -framework Foundation -fobjc-arc -o dylibify
           file dylibify
 
+      - name: Free disk space (Intel image ships many unused toolchains)
+        run: |
+          df -h /
+          sudo rm -rf /Applications/Xcode_16*.app
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* || true
+          rm -rf ~/Library/Developer/CoreSimulator/* || true
+          df -h /
+
       - name: Check cached patched SideStore IPA
         id: ss-ipa-cache
         uses: actions/cache@v4
@@ -90,7 +98,8 @@ jobs:
         run: |
           set -o pipefail
           rm -rf AltStore/Resources/Icons.xcassets/Modern/*
-          NSUnbufferedIO=YES make -B build 2>&1 | tee ../sidestore-build.log | tail -n 120
+          NSUnbufferedIO=YES make -B build > ../sidestore-build.log 2>&1 || { tail -n 150 ../sidestore-build.log; exit 1; }
+          tail -n 120 ../sidestore-build.log
           make fakesign
           chmod +x ../SideStorePatches/compile_localized_storyboards.sh
           bash ../SideStorePatches/compile_localized_storyboards.sh \
@@ -212,7 +221,6 @@ jobs:
 
       - name: Archive Ultimate Edition (Built-in StikJIT 2.0.1 + StikDebug 3.3.0)
         run: |
-          set -o pipefail
           mkdir -p build/logs
           xcodebuild archive \
             -project LiveContainer/LiveContainer.xcodeproj \
@@ -223,7 +231,8 @@ jobs:
             -derivedDataPath "$PWD/build/dd-ultimate" \
             -archivePath "$PWD/build/archive-ultimate" \
             -xcconfig "$PWD/scripts/xcconfig/ultimate.xcconfig" \
-            2>&1 | tee build/logs/ultimate.log | tail -n 100
+            > build/logs/ultimate.log 2>&1 || { tail -n 130 build/logs/ultimate.log; exit 1; }
+          tail -n 100 build/logs/ultimate.log
 
       - name: Package Ultimate & Ultimate-ThemeMod Editions
         run: |
