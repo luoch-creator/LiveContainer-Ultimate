@@ -7,7 +7,7 @@ jobs:
     runs-on: xcode-27
     steps:
       - run: sw_vers && xcodebuild -version
-  probe-macos26:
-    runs-on: macos-26
+  probe-xcode27-xlarge:
+    runs-on: xcode-27-xlarge
     steps:
-      - run: sw_vers && xcodebuild -version && ls /Applications | grep -i xcode
+      - run: sw_vers && xcodebuild -version
