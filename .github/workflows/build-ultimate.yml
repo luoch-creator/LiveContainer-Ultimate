@@ -142,9 +142,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: LiveContainer/Dependencies
-          key: lc-deps-stikjit-201-src-v2-${{ env.XCODE_ID }}
+          key: lc-deps-stikjit-201-src-v3-${{ env.XCODE_ID }}
 
-      - name: Build StikJIT 2.0.1 from source (toolchain-matched swiftinterface)
+      - name: Build StikJIT 2.0.1 from source (toolchain-matched swiftmodule)
         if: steps.lc-deps-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -160,7 +160,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath build/StikJIT-iOS \
             SKIP_INSTALL=NO \
-            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
             CODE_SIGNING_ALLOWED=NO \
             > "$GITHUB_WORKSPACE/build/logs/stikjit-build.log" 2>&1 || { tail -n 120 "$GITHUB_WORKSPACE/build/logs/stikjit-build.log"; exit 1; }
           xcodebuild -create-xcframework \
