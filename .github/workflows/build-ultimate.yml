@@ -38,6 +38,9 @@ jobs:
         with:
           xcode-version: '27.2'
 
+      - name: Detect Xcode version (toolchain-scoped cache keys)
+        run: echo "XCODE_ID=$(xcodebuild -version | awk 'NR==1{print $2}')" >> "$GITHUB_ENV"
+
       - name: Install build tools (ldid & dylibify)
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 brew install ldid || true
@@ -135,10 +138,42 @@ jobs:
           bash StikPairFFI/build_xcframework.sh "$PWD/dist/StikPairFFI.xcframework"
 
       - name: Restore LiveContainer Dependencies cache (StikJIT 2.0.1)
+        id: lc-deps-cache
         uses: actions/cache@v4
         with:
           path: LiveContainer/Dependencies
-          key: lc-deps-stikjit-201-v1
+          key: lc-deps-stikjit-201-src-v2-${{ env.XCODE_ID }}
+
+      - name: Build StikJIT 2.0.1 from source (toolchain-matched swiftinterface)
+        if: steps.lc-deps-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen || true
+          command -v xcodegen || { echo "xcodegen missing after brew install"; exit 1; }
+          git clone --depth=1 --branch 2.0.1 https://github.com/StikDebug/StikJIT.git /tmp/StikJIT-src
+          mkdir -p build/logs
+          cd /tmp/StikJIT-src
+          xcodegen generate
+          xcodebuild archive \
+            -project StikJIT.xcodeproj \
+            -scheme StikJIT \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/StikJIT-iOS \
+            SKIP_INSTALL=NO \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            > "$GITHUB_WORKSPACE/build/logs/stikjit-build.log" 2>&1 || { tail -n 120 "$GITHUB_WORKSPACE/build/logs/stikjit-build.log"; exit 1; }
+          xcodebuild -create-xcframework \
+            -framework build/StikJIT-iOS.xcarchive/Products/Library/Frameworks/StikJIT.framework \
+            -output StikJIT.xcframework
+          PLIST=StikJIT.xcframework/ios-arm64/StikJIT.framework/Info.plist
+          VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
+          [ "$VER" = "2.0.1" ] || { echo "StikJIT version mismatch: got $VER, expected 2.0.1"; exit 1; }
+          rm -rf "$GITHUB_WORKSPACE/LiveContainer/Dependencies/StikJIT.xcframework"
+          mkdir -p "$GITHUB_WORKSPACE/LiveContainer/Dependencies"
+          mv StikJIT.xcframework "$GITHUB_WORKSPACE/LiveContainer/Dependencies/StikJIT.xcframework"
+          tail -n 5 "$GITHUB_WORKSPACE/build/logs/stikjit-build.log"
+          ls -la "$GITHUB_WORKSPACE/LiveContainer/Dependencies/StikJIT.xcframework"
 
       - name: Prepare LiveContainer Dependencies
         working-directory: LiveContainer
