@@ -40,7 +40,8 @@ jobs:
 
       - name: Install build tools (ldid & dylibify)
         run: |
-          brew install ldid
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ldid || true
+          command -v ldid || { echo "ldid missing after brew install"; exit 1; }
           git clone --depth=1 https://github.com/LiveContainer/dylibify.git /tmp/dylibify-src
           clang /tmp/dylibify-src/main.m -framework Foundation -fobjc-arc -o dylibify
           file dylibify
